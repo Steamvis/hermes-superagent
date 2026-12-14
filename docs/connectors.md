@@ -84,6 +84,19 @@ Run `hermes superagent doctor` to check the connector without starting a worker.
 - The ticket uses the Todoist task ID as its channel unless you set `notify` on the source. If you have an outbound sender, set `notify` to its intended destination. This connector does not post comments or close Todoist tasks.
 - To stop new dispatches, remove `dispatch_project_id`. This leaves existing and queued tickets intact.
 
+#### Recovering an interrupted tick
+
+Restart the timer with the same Superagent home and database. The next tick reports the interruption and runs recovery. Check `hermes superagent status` for current work and `hermes superagent ledger show <item>` for the item history.
+
+| Interruption | What happens next |
+|---|---|
+| Before the ticket transaction commits | SQLite rolls back admission. The next complete, accepted poll can dispatch the task if it still qualifies. |
+| After commit, before a worker claims a slot | The ticket keeps its place in the local queue, even if Todoist is offline. |
+| While starting a subprocess | The child waits for the router to save its PID before executing the worker command. A lost launch is subject to the watchdog grace period and restart budget. |
+| While the worker is running | The watchdog checks the recorded process. Polling the same task again creates no new ticket. |
+
+Keep external writes idempotent. A worker that already changed another system can die before reporting it, and watchdog retries can repeat that change.
+
 ## Taskwarrior
 
 A `command` block, no new code. The export is a list at the top level, so `items` stays out, and `status:waiting` keeps a task you've set to wait on the list. A task that leaves the list is looked up by its UUID, and `rc.json.array=off` makes that one-task export an object, so it only closes once Taskwarrior says it's completed or deleted. A task purged before that lookup stays open for you to close. `env` passes `TASKRC` and `TASKDATA` through when they're set, and changes nothing when they aren't.

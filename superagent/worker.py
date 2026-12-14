@@ -6,9 +6,10 @@ import os
 import re
 import signal
 import subprocess
+import sys
 import threading
 import time
-from collections.abc import Mapping, Sequence, Set
+from collections.abc import Callable, Mapping, Sequence, Set
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -33,6 +34,24 @@ _OUTPUT_TAIL_BYTES = 4000
 _TERMINAL_ESCAPES = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 ARGV_PLACEHOLDERS = ("brief", "ticket", "workdir")
 _PLACEHOLDER = re.compile(r"(?<!\$)\{(" + "|".join(ARGV_PLACEHOLDERS) + r")\}")
+
+# A killed parent closes the pipe. Only a committed PID lets the child exec the worker.
+# The duplicate of stderr closes on successful exec. On failure it carries errno
+# back to the router so pending inputs remain undelivered.
+_EXEC_WORKER = """
+import os
+import sys
+
+if os.read(0, 1) == b'1':
+    errors = os.dup(2)
+    os.dup2(1, 2)
+    try:
+        os.dup2(os.open(os.devnull, os.O_RDONLY), 0)
+        os.execvp(sys.argv[1], sys.argv[1:])
+    except OSError as error:
+        os.write(errors, str(error.errno).encode())
+        sys.exit(1)
+"""
 
 
 class WorkerStopError(RuntimeError):
@@ -61,6 +80,21 @@ class WorkerBackend(Protocol):
     def stop(self, assignment: Assignment) -> None: ...
 
     def last_output(self, assignment: Assignment) -> str: ...
+
+
+def launch_worker(
+    backend: WorkerBackend,
+    ticket: Ticket,
+    assignment: Assignment,
+    token: str,
+    context: str,
+    register_pid: Callable[[int], None],
+) -> None:
+    if isinstance(backend, SubprocessBackend):
+        backend.start(ticket, assignment, token, context, register_pid=register_pid)
+    else:
+        # Other backends keep their existing start contract and manage their own execution.
+        register_pid(backend.start(ticket, assignment, token, context))
 
 
 def render_brief(ticket: Ticket, context: str = "", *, attempt: int = 1, on_behalf_of: str = "") -> str:
@@ -220,7 +254,15 @@ class SubprocessBackend:
         self.on_behalf_of = on_behalf_of
         self.env_names = tuple(env_names)
 
-    def start(self, ticket: Ticket, assignment: Assignment, token: str, context: str = "") -> int:
+    def start(
+        self,
+        ticket: Ticket,
+        assignment: Assignment,
+        token: str,
+        context: str = "",
+        *,
+        register_pid: Callable[[int], None] | None = None,
+    ) -> int:
         if not self.argv:
             raise OSError("no [worker] argv is configured, so no worker can start")
         workdir = (self.workdir_root / ticket.id / assignment.id).absolute()
@@ -234,17 +276,29 @@ class SubprocessBackend:
         env.update(self.extra_env)
         values = {"brief": str(brief), "ticket": ticket.id, "workdir": str(workdir)}
         argv = [_PLACEHOLDER.sub(lambda match: values[match.group(1)], part) for part in self.argv]
+        command = [sys.executable, "-I", "-S", "-c", _EXEC_WORKER, *argv] if register_pid is not None else argv
         with (workdir / "worker.log").open("ab") as log:
             process = subprocess.Popen(
-                argv,
+                command,
                 cwd=workdir,
                 env=env,
-                stdin=subprocess.DEVNULL,
+                stdin=subprocess.PIPE if register_pid is not None else subprocess.DEVNULL,
                 stdout=log,
-                stderr=subprocess.STDOUT,
+                stderr=subprocess.PIPE if register_pid is not None else subprocess.STDOUT,
                 start_new_session=True,
             )
         threading.Thread(target=process.wait, daemon=True).start()
+        if register_pid is not None:
+            assert process.stdin is not None and process.stderr is not None
+            with process.stderr as errors:
+                with process.stdin as gate:
+                    register_pid(process.pid)
+                    gate.write(b"1")
+                if failure := errors.read():
+                    if failure.isdigit():
+                        code = int(failure)
+                        raise OSError(code, os.strerror(code), argv[0])
+                    raise OSError(f"could not start {argv[0]}: {failure[-300:].decode(errors='replace')}")
         return process.pid
 
     def last_output(self, assignment: Assignment) -> str:
