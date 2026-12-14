@@ -6,6 +6,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Protocol
 
+from ..domain import Trigger
 from ..ledger import SourceItem, Upstream
 
 DEFAULT_EVERY_SECONDS = 300.0
@@ -43,6 +44,7 @@ class Poll:
     cursor: str = ""
     problems: tuple[str, ...] = ()
     notes: tuple[str, ...] = ()
+    requests: tuple[Trigger, ...] = ()
 
 
 class Connector(Protocol):

@@ -754,3 +754,48 @@ def test_a_long_worker_summary_is_split_to_fit(router: Router, backend: FakeBack
     texts = [text for _, _, text in router.relay()]
     assert len(texts) == 2
     assert all(len(text) <= MESSAGE_LIMIT for text in texts)
+
+
+@pytest.mark.parametrize("route", ["direct", "offered", "candidate"])
+def test_failed_dispatch_can_be_retried_after_reopening_the_store(
+    router: Router, backend: FakeBackend, route: str
+) -> None:
+    trigger = event()
+    if route == "offered":
+        admit(router, trigger)
+    elif route == "candidate":
+        trigger = event(source="github", addressed=False)
+        router.ingest(trigger)
+
+    def dispatch(target: Router) -> None:
+        if route == "direct":
+            target.ingest(trigger)
+        elif route == "offered":
+            target.dispatch(trigger.id, "fix login")
+        else:
+            target.assess_candidates(FixedAssessor({trigger.id: ("ci-watch", "investigate red main")}))
+
+    with sqlite3.connect(router.store.path) as db:
+        db.execute(
+            "CREATE TRIGGER interrupt BEFORE INSERT ON subscriptions "
+            "BEGIN SELECT RAISE(ABORT, 'subscription failed'); END"
+        )
+        with pytest.raises(sqlite3.IntegrityError, match="subscription failed"):
+            dispatch(router)
+        db.execute("DROP TRIGGER interrupt")
+
+    assert not backend.started
+    restarted = Router(Store(router.store.path), router.rules, backend)
+    dispatch(restarted)
+    dispatch(restarted)
+    [ticket] = restarted.store.list_tickets()
+    assert restarted.store.subscribers(trigger.thread) == [ticket.id]
+    assert [started[0] for started in backend.started] == [ticket.id]
+
+
+def test_simultaneous_deliveries_start_a_single_worker(router: Router, backend: FakeBackend) -> None:
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        results = list(pool.map(router.ingest, [event()] * 8))
+    assert sum(result.outcome is Outcome.DISPATCHED for result in results) == 1
+    assert sum(result.outcome is Outcome.DUPLICATE for result in results) == 7
+    assert len(backend.started) == 1

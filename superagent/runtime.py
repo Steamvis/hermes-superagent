@@ -17,12 +17,12 @@ from .brief import Brief, BriefSettings, build_brief
 from .config import DB_FILENAME, WORKDIRS_DIRNAME, Config, command_for, load_config
 from .connectors import Connector, build_connector
 from .connectors.agents import AgentsConnector
-from .domain import Ticket
+from .domain import Ticket, Trigger
 from .ledger import Ledger
 from .polling import SourceWarning, poll_sources
 from .quota import Held, QuotaGate
 from .relaunch import relaunch_sessions
-from .router import Assessor, Router, Sender, chat_safe, task_label
+from .router import Assessor, Outcome, Router, Sender, chat_safe, task_label
 from .store import Store, split_message
 from .triage import triage_new
 from .watchdog import CheckResult, DriftJudge, check_once
@@ -195,6 +195,7 @@ def _alert_at_once(runtime: Runtime, errors: list[str]) -> None:
 def _run_phases(runtime: Runtime, judge: DriftJudge | None, assessor: Assessor | None) -> TickResult:
     errors: list[str] = [f"config: {runtime.config.problem}"] if runtime.config.problem else []
     tickets: list[Ticket] = []
+    requests: list[Trigger] = []
     checks: list[CheckResult] = []
     delivered: list[tuple[str, str, str]] = []
     warnings: list[SourceWarning] = []
@@ -207,6 +208,7 @@ def _run_phases(runtime: Runtime, judge: DriftJudge | None, assessor: Assessor |
             budget,
             lambda channel, text: runtime.store.queue_message(SOURCE_TICKET, channel, chat_safe(text)),
             command=runtime.command,
+            on_request=None if runtime.config.problem else requests.append,
         )
     except Exception as error:
         logger.exception("polling failed")
@@ -222,6 +224,15 @@ def _run_phases(runtime: Runtime, judge: DriftJudge | None, assessor: Assessor |
     except Exception as error:
         logger.exception("triage failed")
         errors.append(f"triage: {error}")
+    else:
+        for request in requests:
+            try:
+                result = runtime.router.ingest(request, ledger_item=request.thread)
+                if result.outcome is Outcome.DISPATCHED:
+                    tickets.append(runtime.store.get_ticket(result.ticket_ids[0]))
+            except Exception as error:
+                logger.exception("dispatching %s failed", request.id)
+                errors.append(f"dispatch {request.id}: {error}")
     try:
         relaunch_sessions(
             runtime.ledger,
@@ -239,7 +250,7 @@ def _run_phases(runtime: Runtime, judge: DriftJudge | None, assessor: Assessor |
         errors.append(f"brief: {error}")
     if assessor is not None:
         try:
-            tickets = runtime.router.assess_candidates(assessor)
+            tickets.extend(runtime.router.assess_candidates(assessor))
         except Exception as error:
             logger.exception("candidate assessment failed")
             errors.append(f"assess: {error}")

@@ -21,6 +21,7 @@ from .domain import (
 )
 from .framing import frame_trigger, frame_untrusted
 from .gate import RuleMode, Rules, SemanticRule, SourcePolicy, gate
+from .ledger import assign_polled_item, available_for_dispatch
 from .quota import QuotaGate
 from .store import OutboxMessage, Store
 from .worker import WorkerBackend
@@ -101,7 +102,21 @@ class Router:
         self.max_running = max_running
         self.quota = quota
 
-    def ingest(self, trigger: Trigger, *, auto_dispatch: bool = True) -> Disposition:
+    def ingest(self, trigger: Trigger, *, auto_dispatch: bool = True, ledger_item: str = "") -> Disposition:
+        with self.store.transaction() as connection:
+            if ledger_item and not available_for_dispatch(connection, ledger_item):
+                return Disposition(Outcome.IGNORED, "ledger item is not available for dispatch")
+            result = self._record_ingest(trigger, auto_dispatch)
+            if ledger_item and result.outcome is Outcome.DISPATCHED:
+                assign_polled_item(connection, ledger_item, result.ticket_ids[0])
+        if result.outcome is Outcome.DISPATCHED:
+            self.start_worker(self.store.get_ticket(result.ticket_ids[0]))
+        elif result.outcome is Outcome.PASSED_THROUGH and self.is_allowed(trigger):
+            for ticket_id in result.ticket_ids:
+                self._resume_if_waiting(self.store.get_ticket(ticket_id))
+        return result
+
+    def _record_ingest(self, trigger: Trigger, auto_dispatch: bool) -> Disposition:
         decision = gate(trigger, self.rules)
         if not self.store.record_trigger(trigger, decision.admission, decision.reason, self.rules.version):
             return Disposition(Outcome.DUPLICATE, "trigger already recorded")
@@ -119,17 +134,23 @@ class Router:
         if not auto_dispatch:
             return Disposition(Outcome.ADMITTED, decision.reason)
         self.store.mark_assessed(trigger.id, "dispatched")
-        ticket = self._open_ticket(trigger, trigger.text, Strength.EXPLICIT)
+        ticket, created = self._create_ticket(trigger, trigger.text, Strength.EXPLICIT)
+        if not created:
+            return Disposition(Outcome.DUPLICATE, "ticket already recorded", (ticket.id,))
         return Disposition(Outcome.DISPATCHED, decision.reason, (ticket.id,))
 
     def dispatch(self, trigger_id: str, goal: str, project: str = "") -> Ticket:
-        trigger = self._admitted_trigger(trigger_id)
-        if self.store.claim_offered_trigger(trigger_id, "dispatched", OFFER_VALID_SECONDS):
-            return self._open_ticket(trigger, goal, Strength.EXPLICIT, project_name(project))
-        existing = self.store.ticket_for_trigger(trigger_id)
-        if existing is not None and self.store.assessment_of(trigger_id) == "dispatched":
-            return existing
-        raise NotAdmittedError(f"trigger {trigger_id} was already used or is not an offered request")
+        with self.store.transaction():
+            trigger = self._admitted_trigger(trigger_id)
+            if not self.store.claim_offered_trigger(trigger_id, "dispatched", OFFER_VALID_SECONDS):
+                existing = self.store.ticket_for_trigger(trigger_id)
+                if existing is not None and self.store.assessment_of(trigger_id) == "dispatched":
+                    return existing
+                raise NotAdmittedError(f"trigger {trigger_id} was already used or is not an offered request")
+            ticket, created = self._create_ticket(trigger, goal, Strength.EXPLICIT, project_name(project))
+        if created:
+            self.start_worker(ticket)
+        return ticket
 
     def forward(self, trigger_id: str, ticket_id: str) -> Ticket:
         trigger, ticket = self._claim_for_ticket(trigger_id, ticket_id, f"forwarded to {ticket_id}")
@@ -196,8 +217,12 @@ class Router:
             if modes.get(assessment.rule) is not RuleMode.ACT:
                 self.store.mark_assessed(trigger.id, f"recorded by {assessment.rule}: {assessment.goal}")
                 continue
-            self.store.mark_assessed(trigger.id, f"accepted by {assessment.rule}")
-            tickets.append(self._open_ticket(trigger, assessment.goal, Strength.INFERRED))
+            with self.store.transaction():
+                self.store.mark_assessed(trigger.id, f"accepted by {assessment.rule}")
+                ticket, created = self._create_ticket(trigger, assessment.goal, Strength.INFERRED)
+            if created:
+                self.start_worker(ticket)
+            tickets.append(ticket)
         return tickets
 
     def relay(self, send: Sender | None = None, only_channel: str = "") -> list[tuple[str, str, str]]:
@@ -315,22 +340,17 @@ class Router:
             raise NotAdmittedError(f"trigger {trigger_id} is no longer allowed by the current rules")
         return trigger
 
-    def _open_ticket(self, trigger: Trigger, goal: str, strength: Strength, project: str = "") -> Ticket:
+    def _create_ticket(self, trigger: Trigger, goal: str, strength: Strength, project: str = "") -> tuple[Ticket, bool]:
         mandate = Mandate(self.rules.version, goal, strength, trigger.actor, trigger.source, trigger.id)
         source = self.rules.sources.get(trigger.source)
         channel = source.notify if source is not None and source.notify else trigger.channel
-        ticket, created = self.store.create_ticket(goal, mandate, channel, trigger.thread, project)
-        if created:
-            self.start_worker(ticket)
-        return ticket
+        return self.store.create_ticket(goal, mandate, channel, trigger.thread, project)
 
     def _pass_through(self, trigger: Trigger, subscribers: list[str]) -> Disposition:
         framed = frame_trigger(trigger)
         trusted = self.is_allowed(trigger)
         for ticket_id in subscribers:
             self.store.add_input(ticket_id, f"{trigger.source}:{trigger.actor}", framed, trusted=trusted)
-            if trusted:
-                self._resume_if_waiting(self.store.get_ticket(ticket_id))
         self.store.mark_assessed(trigger.id, "passed through")
         return Disposition(Outcome.PASSED_THROUGH, "thread has a live subscriber", tuple(subscribers))
 

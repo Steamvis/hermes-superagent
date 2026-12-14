@@ -1,17 +1,22 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
 import pytest
 
-from superagent.config import parse_config
+from superagent.config import ConfigError, parse_config
 from superagent.connectors import ConnectorConfigError, ConnectorSpec, build_connector, parse_specs
 from superagent.ledger import ItemState, Ledger, Upstream
 from superagent.polling import poll_sources
+from superagent.runtime import open_runtime, tick
 from superagent.starter import Choices, starter_config
+
+from .conftest import FakeBackend
 
 FAKE_TD = Path(__file__).with_name("fake_td.py")
 FIXTURES = Path(__file__).with_name("fixtures")
@@ -198,3 +203,203 @@ def test_setup_writes_a_todoist_block_that_parses() -> None:
     choices = Choices(hermes="/h/hermes", alerts="discord:1", todoist=True)
     [spec] = parse_config(starter_config(choices)).connectors
     assert (spec.type, spec.announce_new, spec.channel) == ("todoist", True, "discord:1")
+
+
+def dispatch_home(home: Path) -> Path:
+    wrapper = todoist_spec(home).settings["td"]
+    config = f"""
+[connectors.inbox]
+type = "todoist"
+td = "{wrapper}"
+env = ["FAKE_TD_FIXTURE"]
+every = "0s"
+dispatch_project_id = "{PROJECTS[0]["id"]}"
+
+[sources.inbox]
+policy = "explicit_only"
+allow = ["1001"]
+
+[worker]
+argv = ["hermes", "-p", "worker", "chat", "-Q", "--query-file", "{{brief}}"]
+max_running = 1
+"""
+    (home / "superagent.toml").write_text(config, encoding="utf-8")
+    return home
+
+
+def ready(identifier: str = "go", **changes: object) -> dict[str, object]:
+    return {**task(identifier, "Write a test", labels=["other", "agent-ready"]), **changes}
+
+
+def snapshot(fixture: Path, *tasks: dict[str, object], **extra: object) -> None:
+    project = {**PROJECTS[0], "isShared": False, "isDeleted": False, "isArchived": False}
+    write(fixture, **{"projects": [project, PROJECTS[1]], "tasks": tasks, **extra})
+
+
+def test_ready_label_routes_once_even_after_edits_and_reopening(
+    tmp_path: Path, fixture: Path, backend: FakeBackend
+) -> None:
+    runtime = open_runtime(dispatch_home(tmp_path))
+    runtime.router.backend = backend
+    snapshot(fixture, ready(labels=[]))
+    assert not tick(runtime).new_tickets
+    description = "x" * 550 + " keep this final constraint"
+    snapshot(fixture, ready(description=description))
+    result = tick(runtime)
+    assert not result.errors
+    [ticket] = result.new_tickets
+    assert ticket.goal == f"Write a test\n\n{description}"
+    assert (ticket.mandate.source, ticket.mandate.actor) == ("inbox", "1001")
+    assert ticket.channel == "go"
+    item = runtime.ledger.get("inbox:go")
+    assert (item.state, item.ticket_id) == (ItemState.ASSIGNED, ticket.id)
+    assert runtime.store.subscribers("inbox:go") == [ticket.id]
+    runtime = open_runtime(tmp_path)
+    runtime.router.backend = backend
+    snapshot(fixture, ready(content="A new title"))
+    assert not tick(runtime).new_tickets
+    runtime.router.cancel(ticket.id, "owner")
+    for labels in ([], ["agent-ready"]):
+        snapshot(fixture, ready(labels=labels))
+        assert not tick(runtime).new_tickets
+    assert len(backend.started) == len(runtime.store.list_tickets()) == 1
+
+
+def test_only_explicit_owner_tasks_in_one_project_run(tmp_path: Path, fixture: Path, backend: FakeBackend) -> None:
+    runtime = open_runtime(dispatch_home(tmp_path))
+    runtime.router.backend = backend
+    snapshot(
+        fixture,
+        ready("roadmap", projectId=PROJECTS[1]["id"]),
+        ready("other", addedByUid="1002"),
+        ready("unknown", addedByUid=None),
+        ready("similar", labels=["agent-ready-later"]),
+        ready("comma", labels=["misc,agent-ready"]),
+        ready("text", content="@agent-ready", labels=[]),
+        ready("deleted", isDeleted=True),
+        ready("done", checked=True),
+        ready("heading", isUncompletable=True),
+        ready("recurring", due={"isRecurring": True}),
+        ready("one"),
+        ready("two"),
+    )
+    result = tick(runtime)
+    assert not result.errors
+    assert {t.channel for t in result.new_tickets} == {"one", "two"}
+    assert len(runtime.ledger.items()) == 12
+    assert len(backend.started) == len(runtime.store.queued_tickets()) == 1
+    assert not tick(runtime).new_tickets
+
+
+@pytest.mark.parametrize("project", [{}, {"isShared": True}, {"isShared": False, "workspaceId": "team"}])
+def test_unverified_or_shared_dispatch_project_fails_closed(
+    tmp_path: Path, fixture: Path, backend: FakeBackend, project: dict[str, object]
+) -> None:
+    runtime = open_runtime(dispatch_home(tmp_path))
+    runtime.router.backend = backend
+    snapshot(fixture, ready(), projects=[{**PROJECTS[0], **project}])
+    tick(runtime)
+    assert not backend.started
+    assert runtime.ledger.source("inbox").failures == 1
+
+
+def test_dispatch_requires_a_fresh_applied_snapshot(tmp_path: Path, fixture: Path, backend: FakeBackend) -> None:
+    runtime = open_runtime(dispatch_home(tmp_path))
+    runtime.router.backend = backend
+    snapshot(fixture, *(task(f"f{i}", "Filler") for i in range(6)))
+    tick(runtime)
+    snapshot(fixture, ready(), next_cursor="more")
+    assert not tick(runtime).new_tickets
+    snapshot(fixture, ready())
+    assert not tick(runtime).new_tickets
+    assert runtime.ledger.source("inbox").held_count == 1
+    snapshot(fixture, ready(), projects_fail=True)
+    assert not tick(runtime).new_tickets
+    runtime.ledger.accept_next_snapshot("inbox")
+    snapshot(fixture, ready())
+    assert len(tick(runtime).new_tickets) == len(backend.started) == 1
+
+
+def test_poll_assignment_rolls_back_with_the_ticket(tmp_path: Path, fixture: Path, backend: FakeBackend) -> None:
+    runtime = open_runtime(dispatch_home(tmp_path))
+    runtime.router.backend = backend
+    snapshot(fixture, ready())
+    with sqlite3.connect(runtime.store.path) as db:
+        db.execute(
+            "CREATE TRIGGER interrupt BEFORE UPDATE OF state ON items WHEN NEW.state='assigned' "
+            "BEGIN SELECT RAISE(ABORT, 'assignment failed'); END"
+        )
+    assert tick(runtime).errors
+    assert not backend.started and not runtime.store.list_tickets()
+    with sqlite3.connect(runtime.store.path) as db:
+        db.execute("DROP TRIGGER interrupt")
+    assert len(tick(runtime).new_tickets) == len(backend.started) == 1
+
+
+def test_dispatch_is_opt_in_and_does_not_run_on_last_good_config(
+    tmp_path: Path, fixture: Path, backend: FakeBackend
+) -> None:
+    config = dispatch_home(tmp_path) / "superagent.toml"
+    original = config.read_text()
+    snapshot(fixture, ready())
+    config.write_text(original.replace("dispatch_project_id", "# dispatch_project_id"))
+    runtime = open_runtime(tmp_path)
+    runtime.router.backend = backend
+    assert not tick(runtime).new_tickets
+    config.write_text(original)
+    open_runtime(tmp_path)
+    config.write_text(original.replace("dispatch_project_id", "dispatch_project_typo"))
+    runtime = open_runtime(tmp_path)
+    runtime.router.backend = backend
+    assert tick(runtime).errors
+    assert not backend.started
+    config.write_text(original)
+    runtime = open_runtime(tmp_path)
+    runtime.router.backend = backend
+    assert len(tick(runtime).new_tickets) == 1
+
+
+def test_dispatch_respects_ledger_decisions(tmp_path: Path, fixture: Path, backend: FakeBackend) -> None:
+    config = dispatch_home(tmp_path) / "superagent.toml"
+    with config.open("a") as out:
+        out.write('\n[[triage]]\nmatch = { id = "skip" }\nignore = "owner only"\n')
+    runtime = open_runtime(tmp_path)
+    runtime.router.backend = backend
+    snapshot(fixture, ready("skip"), ready("later"))
+    runtime.ledger.record("inbox", build_connector(runtime.config.connectors[0]).poll("").items[1])
+    runtime.ledger.snooze("inbox:later", time.time() + 3600, "owner")
+    assert not tick(runtime).new_tickets
+    assert runtime.ledger.get("inbox:skip").state is ItemState.IGNORED
+    assert not backend.started
+
+
+def test_dispatch_rejects_an_ambiguous_snapshot(tmp_path: Path, fixture: Path, backend: FakeBackend) -> None:
+    runtime = open_runtime(dispatch_home(tmp_path))
+    runtime.router.backend = backend
+    snapshot(fixture, ready(), ready(labels=[]))
+    assert not tick(runtime).new_tickets
+    assert runtime.ledger.source("inbox").failures == 1
+
+
+@pytest.mark.parametrize(
+    ("key", "invalid"),
+    [
+        ("explicit_only", "candidate"),
+        ('allow = ["1001"]', "allow = []"),
+        ('allow = ["1001"]', 'allow = ["*"]'),
+        ("[sources.inbox]", "[sources.other]"),
+        (PROJECTS[0]["id"], "*"),
+        ("every =", "track = false\nevery ="),
+        ("every =", "owned = true\nevery ="),
+    ],
+)
+def test_dispatch_needs_a_project_worker_and_explicit_creator_rules(tmp_path: Path, key: str, invalid: str) -> None:
+    config = (dispatch_home(tmp_path) / "superagent.toml").read_text()
+    with pytest.raises(ConfigError):
+        parse_config(config.replace(key, invalid))
+
+
+def test_dispatch_needs_a_worker(tmp_path: Path) -> None:
+    config = (dispatch_home(tmp_path) / "superagent.toml").read_text()
+    with pytest.raises(ConfigError, match="worker"):
+        parse_config(config.split("[worker]")[0])

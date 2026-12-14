@@ -7,6 +7,7 @@ import sqlite3
 import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
@@ -158,6 +159,7 @@ def _queue(connection: sqlite3.Connection, ticket_id: str, channel: str, text: s
 class Store:
     def __init__(self, path: Path) -> None:
         self.path = path
+        self._active: ContextVar[sqlite3.Connection | None] = ContextVar("store_connection", default=None)
         path.parent.mkdir(parents=True, exist_ok=True)
         connection = sqlite3.connect(path, timeout=BUSY_TIMEOUT_SECONDS, isolation_level=None)
         try:
@@ -177,7 +179,21 @@ class Store:
             connection.close()
 
     @contextmanager
+    def transaction(self) -> Iterator[sqlite3.Connection]:
+        """Group synchronous store calls. Run workers and external callbacks only after commit."""
+        with self._connect() as connection:
+            token = self._active.set(connection)
+            try:
+                yield connection
+            finally:
+                self._active.reset(token)
+
+    @contextmanager
     def _connect(self) -> Iterator[sqlite3.Connection]:
+        active = self._active.get()
+        if active is not None:
+            yield active
+            return
         connection = sqlite3.connect(self.path, timeout=BUSY_TIMEOUT_SECONDS, isolation_level=None)
         connection.row_factory = sqlite3.Row
         try:

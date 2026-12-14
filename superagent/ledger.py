@@ -168,6 +168,24 @@ def item_id(connector: str, external_id: str) -> str:
     return f"{connector}:{external_id}"
 
 
+def available_for_dispatch(connection: sqlite3.Connection, identifier: str) -> bool:
+    item = _reload(connection, identifier)
+    return (
+        item.state is ItemState.NEW
+        and item.upstream is Upstream.OPEN
+        and item.missing_since is None
+        and item.ticket_id is None
+        and (item.snoozed_until is None or item.snoozed_until <= time.time())
+    )
+
+
+def assign_polled_item(connection: sqlite3.Connection, identifier: str, ticket_id: str) -> None:
+    """Bind the ledger item in the same transaction that creates its ticket."""
+    row = _reload_row(connection, identifier)
+    connection.execute("UPDATE items SET ticket_id = ? WHERE id = ?", (ticket_id, identifier))
+    _move(connection, row, time.time(), "rule:dispatch", ItemState.ASSIGNED, f"assigned to {ticket_id}", None)
+
+
 def _handle_for(identifier: str, length: int) -> str:
     digest = base64.b32encode(hashlib.sha256(identifier.encode()).digest()).decode().lower()
     return HANDLE_PREFIX + digest[:length]
