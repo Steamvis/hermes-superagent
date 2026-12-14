@@ -24,7 +24,7 @@ from .gate import RuleMode, Rules, SemanticRule, SourcePolicy, gate
 from .ledger import assign_polled_item, available_for_dispatch
 from .quota import QuotaGate
 from .store import OutboxMessage, Store
-from .worker import WorkerBackend
+from .worker import WorkerBackend, launch_worker
 
 logger = logging.getLogger(__name__)
 
@@ -109,6 +109,7 @@ class Router:
             result = self._record_ingest(trigger, auto_dispatch)
             if ledger_item and result.outcome is Outcome.DISPATCHED:
                 assign_polled_item(connection, ledger_item, result.ticket_ids[0])
+                self.store.enqueue_new_ticket(result.ticket_ids[0])
         if result.outcome is Outcome.DISPATCHED:
             self.start_worker(self.store.get_ticket(result.ticket_ids[0]))
         elif result.outcome is Outcome.PASSED_THROUGH and self.is_allowed(trigger):
@@ -283,9 +284,14 @@ class Router:
         rules = self.rules.sources.get(trigger.source)
         return rules is not None and trigger.actor in rules.allow
 
-    def start_worker(self, ticket: Ticket, *, restart: bool = False) -> Assignment | None:
+    def start_worker(self, ticket: Ticket, *, restart: bool = False, from_queue: bool = False) -> Assignment | None:
         created = self.store.create_assignment(
-            ticket.id, self.max_running, self._queued_text(ticket), restart=restart, held_text=self._held_text(ticket)
+            ticket.id,
+            self.max_running,
+            self._queued_text(ticket),
+            restart=restart,
+            held_text=self._held_text(ticket),
+            from_queue=from_queue,
         )
         if created is None:
             return None
@@ -295,7 +301,7 @@ class Router:
         started = []
         holding = self.quota is not None and self.quota.holding() is not None
         for ticket in self.store.queued_tickets():
-            assignment = self.start_worker(ticket)
+            assignment = self.start_worker(ticket, from_queue=True)
             if assignment is None and holding:
                 continue
             if assignment is None:
@@ -325,8 +331,14 @@ class Router:
             last = reports[-1]
             history = f"{last.summary}\nIt asked: {last.question}" if last.question else last.summary
             parts.insert(0, frame_untrusted("what the last worker reported", history, keep_tail=True))
-        pid = self.backend.start(ticket, assignment, token, "\n".join(parts))
-        self.store.set_assignment_pid(assignment.id, pid)
+        launch_worker(
+            self.backend,
+            ticket,
+            assignment,
+            token,
+            "\n".join(parts),
+            register_pid=lambda pid: self.store.set_assignment_pid(assignment.id, pid),
+        )
         self.store.mark_inputs_delivered([seq for seq, _, _, _ in pending])
         return self.store.get_assignment(assignment.id)
 
