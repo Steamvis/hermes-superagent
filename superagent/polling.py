@@ -7,6 +7,7 @@ from dataclasses import dataclass
 
 from .agents import redact
 from .connectors import Connector, ConnectorSpec
+from .domain import Trigger
 from .ledger import Item, ItemState, Ledger, LedgerError, SourceState, item_id
 
 logger = logging.getLogger(__name__)
@@ -42,6 +43,7 @@ def poll_sources(
     notify: Notify | None = None,
     *,
     command: str = "superagent",
+    on_request: Callable[[Trigger], None] | None = None,
 ) -> list[SourceWarning]:
     deadline = time.monotonic() + budget_seconds
     states = {spec.name: ledger.source(spec.name) for spec in specs}
@@ -61,7 +63,10 @@ def poll_sources(
                     "half of [tick] deadline_seconds, so it never runs: lower its timeout or raise the deadline",
                 )
             else:
-                poll_one(ledger, spec, connector, state, deadline, notify, command=command)
+                requests = poll_one(ledger, spec, connector, state, deadline, notify, command=command)
+                if on_request is not None:
+                    for request in requests:
+                        on_request(request)
         except Exception:
             logger.exception("polling %s failed outside the connector", spec.name)
     warnings: list[SourceWarning] = []
@@ -79,7 +84,7 @@ def poll_one(
     notify: Notify | None = None,
     *,
     command: str = "superagent",
-) -> None:
+) -> tuple[Trigger, ...]:
     ledger.begin_poll(spec.name)
     try:
         poll = connector.poll(state.cursor)
@@ -123,12 +128,14 @@ def poll_one(
     except Exception as error:
         logger.warning("polling %s failed: %s", spec.name, error)
         ledger.poll_failed(spec.name, str(error) or type(error).__name__)
-        return
+        return ()
     ledger.poll_succeeded(
         spec.name, count=len(poll.items), new_items=new_items, cursor=poll.cursor, applied=applied, held=held
     )
     if applied:
         confirm_vanished(ledger, spec, connector, deadline)
+        return poll.requests
+    return ()
 
 
 def new_items_message(name: str, items: Sequence[Item], command: str = "superagent") -> str:

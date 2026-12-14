@@ -21,6 +21,7 @@ from .domain import (
 )
 from .framing import frame_trigger, frame_untrusted
 from .gate import RuleMode, Rules, SemanticRule, SourcePolicy, gate
+from .ledger import assign_polled_item, available_for_dispatch
 from .quota import QuotaGate
 from .store import OutboxMessage, Store
 from .worker import WorkerBackend
@@ -101,9 +102,13 @@ class Router:
         self.max_running = max_running
         self.quota = quota
 
-    def ingest(self, trigger: Trigger, *, auto_dispatch: bool = True) -> Disposition:
-        with self.store.transaction():
+    def ingest(self, trigger: Trigger, *, auto_dispatch: bool = True, ledger_item: str = "") -> Disposition:
+        with self.store.transaction() as connection:
+            if ledger_item and not available_for_dispatch(connection, ledger_item):
+                return Disposition(Outcome.IGNORED, "ledger item is not available for dispatch")
             result = self._record_ingest(trigger, auto_dispatch)
+            if ledger_item and result.outcome is Outcome.DISPATCHED:
+                assign_polled_item(connection, ledger_item, result.ticket_ids[0])
         if result.outcome is Outcome.DISPATCHED:
             self.start_worker(self.store.get_ticket(result.ticket_ids[0]))
         elif result.outcome is Outcome.PASSED_THROUGH and self.is_allowed(trigger):

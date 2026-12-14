@@ -11,7 +11,7 @@ from pathlib import Path
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from .connectors import ConnectorConfigError, ConnectorSpec, duration, parse_specs
-from .gate import Rules, RulesError, parse_rules
+from .gate import Rules, RulesError, SourcePolicy, parse_rules
 from .triage import TriageError, TriageRule, parse_triage
 from .watchdog import WatchdogPolicy
 from .worker import ARGV_PLACEHOLDERS
@@ -164,6 +164,21 @@ def parse_config(raw: str) -> Config:
         connectors = parse_specs(data.get("connectors", {}))
     except ConnectorConfigError as error:
         raise ConfigError(str(error)) from error
+    for spec in connectors:
+        if spec.type == "todoist" and spec.settings.get("dispatch_project_id"):
+            source = rules.sources.get(spec.name)
+            if not worker_argv:
+                raise ConfigError(f"[connectors.{spec.name}] dispatch_project_id needs [worker] argv")
+            if (
+                not source
+                or source.policy is not SourcePolicy.EXPLICIT_ONLY
+                or source.via_router
+                or not source.allow
+                or not all(uid.isdecimal() for uid in source.allow)
+            ):
+                raise ConfigError(
+                    f"[sources.{spec.name}] use explicit_only, allow with numeric creator IDs and via_router=false"
+                )
     quota_source = _quota_source(_table(data, "worker").get("quota_source", ""), connectors, quota_floor)
     try:
         triage, area_channels = parse_triage(data.get("triage", []), data.get("areas", {}))

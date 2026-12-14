@@ -57,6 +57,33 @@ type = "todoist"
 every = "5m"
 ```
 
+### Start a worker from a private Todoist project
+
+The connector above only records tasks. To dispatch work, use a dedicated personal project that only you can edit. Copy its ID from `td project list --all --json --full` and your creator ID from `addedByUid` on a task you wrote in `td task list --all --json --full`. Replace the sample IDs below. A configured Hermes worker profile must have the plugin enabled.
+
+```toml
+[connectors.todoist]
+type = "todoist"
+every = "1m"
+dispatch_project_id = "sampleProject"
+
+[sources.todoist]
+policy = "explicit_only"
+allow = ["1001"]
+
+[worker]
+argv = ["hermes", "-p", "worker", "chat", "-Q", "--query-file", "{brief}", "-t", "superagent"]
+max_running = 1
+```
+
+Run `hermes superagent doctor` to check the connector without starting a worker. Add the exact label `agent-ready` to a test task. Run `hermes superagent tick` twice, or use your existing timer. The first eligible poll returns a ticket under `new_tickets`. Later polls, edits and reapplying the label won't start a second ticket for the same task in this database.
+
+- Polling still records tasks from all projects. Dispatch requires a complete, accepted snapshot and a valid current config. Shared projects, workspace projects and the Inbox cannot be dispatch projects.
+- The router checks the task creator against `allow`. The label grants permission to run the title and full description as the goal. Only label tasks you have reviewed. Existing labeled tasks can run on the first tick.
+- Only new, unsnoozed ledger items qualify. Recurring tasks, headings and items claimed by triage rules are skipped. The router applies the regular worker queue and quota controls.
+- The ticket uses the Todoist task ID as its channel unless you set `notify` on the source. If you have an outbound sender, set `notify` to its intended destination. This connector does not post comments or close Todoist tasks.
+- To stop new dispatches, remove `dispatch_project_id`. This leaves existing and queued tickets intact.
+
 ## Taskwarrior
 
 A `command` block, no new code. The export is a list at the top level, so `items` stays out, and `status:waiting` keeps a task you've set to wait on the list. A task that leaves the list is looked up by its UUID, and `rc.json.array=off` makes that one-task export an object, so it only closes once Taskwarrior says it's completed or deleted. A task purged before that lookup stays open for you to close. `env` passes `TASKRC` and `TASKDATA` through when they're set, and changes nothing when they aren't.

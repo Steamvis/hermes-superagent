@@ -179,12 +179,12 @@ class Store:
             connection.close()
 
     @contextmanager
-    def transaction(self) -> Iterator[None]:
+    def transaction(self) -> Iterator[sqlite3.Connection]:
         """Group synchronous store calls. Run workers and external callbacks only after commit."""
         with self._connect() as connection:
             token = self._active.set(connection)
             try:
-                yield
+                yield connection
             finally:
                 self._active.reset(token)
 
